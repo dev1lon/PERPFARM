@@ -83,6 +83,18 @@ describe("measured depth", () => {
     expect(measuredDepthUsd({ impact_bps_10k: 4, impact_bps_50k: 9 })).toBe(50_000);
     expect(measuredDepthUsd({ spread_bps: 2 })).toBeNull();
   });
+
+  it("drops partial legacy walks before interpolating", () => {
+    const snapshot = { spread_bps: 2, impact_bps_10k: 3, depth_usd_10k: 10_000, impact_bps_50k: 8, depth_usd_50k: 20_000 };
+    expect(measuredDepthUsd(snapshot)).toBe(10_000);
+    expect(sampleFromSnapshot(snapshot, 15_000)).toBeNull();
+    expect(sampleFromSnapshot(snapshot, 10_000)?.impactBps).toBe(3);
+  });
+
+  it("removes the half spread from mid-referenced buckets before interpolating", () => {
+    const snapshot = { spread_bps: 4, impact_bps_10k: 6, depth_usd_10k: 10_000 };
+    expect(sampleFromSnapshot(snapshot, 5_000, "cheapest", true)).toMatchObject({ legBps: 4, spreadBps: 4, impactBps: 2 });
+  });
 });
 
 /**

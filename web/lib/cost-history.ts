@@ -17,6 +17,7 @@
  */
 import { secondsUntilNextCollection } from "@/lib/cache";
 import { getPool } from "@/lib/db";
+import type { VenueFees } from "@/lib/venue-fees";
 import {
   quoteCurveImpactBps,
   quoteCurveMarkPrice,
@@ -107,6 +108,19 @@ export type CostSample = {
   firstLimitSide: "long" | "short" | null;
 };
 
+/** Same-venue hedge: half the combined turnover rests, half crosses. */
+export function sameVenueExecutionCost(
+  turnoverUsd: number,
+  sample: Pick<CostSample, "spreadBps" | "impactBps">,
+  fees: VenueFees,
+) {
+  const usdPerBps = turnoverUsd / 20_000;
+  const spreadUsd = usdPerBps * sample.spreadBps / 2;
+  const slippageUsd = usdPerBps * sample.impactBps;
+  const feesUsd = usdPerBps * (fees.makerBps + fees.takerBps);
+  return { spreadUsd, slippageUsd, feesUsd, totalUsd: spreadUsd + slippageUsd + feesUsd };
+}
+
 export type ImpactSnapshot = {
   /** `book_snapshots.ts`, as the driver hands it over: node-postgres decodes a
    *  `timestamptz` into a Date, and a literal from a test is a string. Carried
@@ -117,6 +131,9 @@ export type ImpactSnapshot = {
   impact_bps_10k?: string | number | null;
   impact_bps_50k?: string | number | null;
   impact_bps_100k?: string | number | null;
+  depth_usd_10k?: string | number | null;
+  depth_usd_50k?: string | number | null;
+  depth_usd_100k?: string | number | null;
   quote_curve_json?: unknown;
 };
 
@@ -191,17 +208,15 @@ export function sampleFromSnapshot(
   snapshot: ImpactSnapshot,
   fillNotionalUsd: number,
   impactMode: QuoteCurveImpactMode = "cheapest",
+  legacyImpactIncludesSpread = false,
 ): CostSample | null {
   const spreadBps = asNumber(snapshot.spread_bps);
+  if (spreadBps === null) return null;
   const curveMaxUsd = quoteCurveMaxNotionalUsd(snapshot.quote_curve_json);
   const impactBps = curveMaxUsd === null
-    ? impactAtNotional(fillNotionalUsd, [
-        [10_000, asNumber(snapshot.impact_bps_10k)],
-        [50_000, asNumber(snapshot.impact_bps_50k)],
-        [100_000, asNumber(snapshot.impact_bps_100k)],
-      ])
+    ? impactAtNotional(fillNotionalUsd, legacyImpactAnchors(snapshot, legacyImpactIncludesSpread ? spreadBps / 2 : 0))
     : quoteCurveImpactBps(snapshot.quote_curve_json, fillNotionalUsd, impactMode);
-  if (spreadBps === null || impactBps === null) return null;
+  if (impactBps === null) return null;
   return {
     legBps: spreadBps / 2 + impactBps,
     spreadBps,
@@ -210,6 +225,22 @@ export function sampleFromSnapshot(
     ts: asIsoTs(snapshot.ts),
     firstLimitSide: quoteCurveMarketSide(snapshot.quote_curve_json, fillNotionalUsd)?.firstLimitSide ?? null,
   };
+}
+
+function legacyImpactAnchors(snapshot: ImpactSnapshot, spreadToRemove = 0): Array<[number, number | null]> {
+  const buckets = [
+    [10_000, snapshot.impact_bps_10k, snapshot.depth_usd_10k],
+    [50_000, snapshot.impact_bps_50k, snapshot.depth_usd_50k],
+    [100_000, snapshot.impact_bps_100k, snapshot.depth_usd_100k],
+  ] as const;
+  return buckets.map(([usd, impact, depth]) => {
+    const bps = asNumber(impact);
+    const reachableUsd = asNumber(depth);
+    // A partial walk carries the VWAP of a smaller fill. Older rows without
+    // depth metadata still use their recorded impact bucket.
+    return [usd, bps === null || (reachableUsd !== null && reachableUsd < usd)
+      ? null : Math.max(0, bps - spreadToRemove)];
+  });
 }
 
 /**
@@ -222,12 +253,7 @@ export function sampleFromSnapshot(
 export function measuredDepthUsd(snapshot: ImpactSnapshot): number | null {
   const curveMaxUsd = quoteCurveMaxNotionalUsd(snapshot.quote_curve_json);
   if (curveMaxUsd !== null) return curveMaxUsd;
-  const anchors: Array<[number, number | null]> = [
-    [10_000, asNumber(snapshot.impact_bps_10k)],
-    [50_000, asNumber(snapshot.impact_bps_50k)],
-    [100_000, asNumber(snapshot.impact_bps_100k)],
-  ];
-  const measured = anchors.filter(([, bps]) => bps !== null).map(([usd]) => usd);
+  const measured = legacyImpactAnchors(snapshot).filter(([, bps]) => bps !== null).map(([usd]) => usd);
   return measured.length > 0 ? Math.max(...measured) : null;
 }
 
@@ -327,7 +353,7 @@ export type VenueMarket = {
 type VenueMarketRow = ImpactSnapshot & {
   pair: string;
   symbol: string;
-  ts: string;
+  ts: string | Date;
   rn: number;
   volume_24h_usd: string | number | null;
   open_interest_usd: string | number | null;
@@ -343,13 +369,18 @@ type VenueMarketRow = ImpactSnapshot & {
  * market reading differently on the protocol page than in the cross table. The
  * worker already records all of it hourly; the site reads what it recorded.
  */
-export async function loadVenueMarkets(venueSlug: string, fillNotionalUsd: number): Promise<Map<string, VenueMarket>> {
+export async function loadVenueMarkets(
+  venueSlug: string,
+  fillNotionalUsd: number,
+  keyBy: "pair" | "symbol" = "pair",
+): Promise<Map<string, VenueMarket>> {
   const rows = await rowsFor<VenueMarketRow>(`markets:${venueSlug}`, () =>
     getPool().query<VenueMarketRow>(
       `WITH v AS (SELECT id FROM venues WHERE slug = $3),
      ranked AS (
-       SELECT m.symbol_canonical AS pair, m.symbol, m.asset_class, b.ts,
+       SELECT m.id AS market_id, m.symbol_canonical AS pair, m.symbol, m.asset_class, b.ts,
               b.spread_bps, b.impact_bps_10k, b.impact_bps_50k, b.impact_bps_100k,
+              b.depth_usd_10k, b.depth_usd_50k, b.depth_usd_100k,
               to_jsonb(b) -> 'quote_curve_json' AS quote_curve_json,
               row_number() OVER (PARTITION BY b.market_id ORDER BY b.ts DESC) AS rn
        FROM book_snapshots b
@@ -358,7 +389,7 @@ export async function loadVenueMarkets(venueSlug: string, fillNotionalUsd: numbe
          AND b.ts >= now() - make_interval(hours => $4)
      ),
      vol AS (
-       SELECT DISTINCT ON (s.market_id) m.symbol_canonical AS pair,
+       SELECT DISTINCT ON (s.market_id) s.market_id,
               s.volume_24h_usd, s.open_interest_usd
        FROM volume_snapshots s
        JOIN markets m ON m.id = s.market_id
@@ -367,35 +398,41 @@ export async function loadVenueMarkets(venueSlug: string, fillNotionalUsd: numbe
      )
      SELECT ranked.pair, ranked.symbol, ranked.asset_class, ranked.ts, ranked.rn,
             ranked.spread_bps, ranked.impact_bps_10k, ranked.impact_bps_50k,
+            ranked.depth_usd_10k, ranked.depth_usd_50k, ranked.depth_usd_100k,
             ranked.impact_bps_100k, ranked.quote_curve_json,
             vol.volume_24h_usd, vol.open_interest_usd
-     FROM ranked LEFT JOIN vol ON vol.pair = ranked.pair
+     FROM ranked LEFT JOIN vol ON vol.market_id = ranked.market_id
      WHERE ranked.rn <= $1 AND (ranked.rn - 1) % $2 = 0
-     ORDER BY ranked.pair, ranked.rn`,
+     ORDER BY ranked.rn, ranked.ts DESC, ranked.symbol`,
       [HISTORY_MAX_SNAPSHOTS, HISTORY_SAMPLE_STRIDE, venueSlug, HISTORY_WINDOW_HOURS],
     ),
   );
 
-  const byPair = new Map<string, VenueMarket>();
+  const markets = new Map<string, VenueMarket>();
+  // These two feeds store their legacy walk relative to mid, including spread.
+  const legacyImpactIncludesSpread = venueSlug === "nado" || venueSlug === "hibachi";
   for (const row of rows) {
-    const sample = sampleFromSnapshot(row, fillNotionalUsd);
-    const existing = byPair.get(row.pair);
+    const bookTs = asIsoTs(row.ts);
+    if (bookTs === null) continue;
+    const key = row[keyBy];
+    const existing = markets.get(key);
+    // When a hedge uses canonical pairs, keep the listing with the latest book.
+    if (existing && existing.symbol !== row.symbol) continue;
+    const sample = sampleFromSnapshot(row, fillNotionalUsd, "cheapest", legacyImpactIncludesSpread);
     if (existing) {
       if (sample !== null) existing.samples.push(sample);
       continue;
     }
     // rn = 1 sorts first, so the first row seen for a pair is its newest.
     //
-    // The entry is created even when that newest book cannot price the size
-    // asked for -- `samples` is then empty and `depthUsd` says how deep the
-    // book IS measured. A market dropped for want of depth can therefore be
-    // named as unmeasured at this size rather than vanishing without a word.
+    // Keep the newest book's timestamp and depth even if only older books
+    // support this fill size.
     // The stored quote curve carries bid AND ask per size, so the cheaper
     // side to cross is derivable from it -- no live book required.
-    byPair.set(row.pair, {
+    markets.set(key, {
       pair: row.pair,
       symbol: row.symbol,
-      bookTs: row.ts,
+      bookTs,
       volume24hUsd: asNumber(row.volume_24h_usd),
       openInterestUsd: asNumber(row.open_interest_usd),
       assetClass: row.asset_class,
@@ -404,7 +441,7 @@ export async function loadVenueMarkets(venueSlug: string, fillNotionalUsd: numbe
       samples: sample === null ? [] : [sample],
     });
   }
-  return byPair;
+  return markets;
 }
 
 export type CostQuote = {

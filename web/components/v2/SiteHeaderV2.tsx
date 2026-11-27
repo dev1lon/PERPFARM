@@ -8,7 +8,7 @@ import { LocaleSwitch, ThemeSwitch } from "@/components/v2/HeaderToggles";
 
 /** Shared sticky header for the canonical Home + protocol pages. Nav
  *  anchors point at the home sections so they work from any page. */
-export function SiteHeaderV2() {
+export function SiteHeaderV2({ current }: { current?: "/cost" } = {}) {
   const locale = useLocale();
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -35,6 +35,7 @@ export function SiteHeaderV2() {
 
   const items: [string, string][] = [
     ["/#protocols", tr(locale, "Protocols", "Протоколы")],
+    ["/cost", "Cost"],
     ["/how-it-works", tr(locale, "How it works", "Как это работает")],
     ["/methodology", tr(locale, "Methodology", "Методология")],
   ];
@@ -46,17 +47,17 @@ export function SiteHeaderV2() {
           <Image src="/icon.svg" alt="" aria-hidden width={26} height={26} className="h-[26px] w-[26px] rounded-lg" />
           <span className="text-base font-bold tracking-tight text-text-primary">PerpFarm</span>
         </Link>
-        <div className="flex items-center gap-5 sm:gap-7">
+        <nav aria-label="Main navigation" className="flex items-center gap-5 sm:gap-7">
           {items.map(([href, label]) => (
-            <Link key={href} href={href} className={`hidden sm:inline ${link}`}>
+            <Link key={href} href={href} aria-current={current === href ? "page" : undefined}
+              className={`${href === "/cost" ? "" : "hidden md:inline"} ${current === href ? "text-sm font-semibold text-accent" : link}`}>
               {label}
             </Link>
           ))}
           <div className="flex items-center gap-2">
             <LocaleSwitch />
             <ThemeSwitch />
-            {/* The nav links collapse below `sm`, so phones reach them here. */}
-            <div ref={menuRef} className="relative sm:hidden">
+            <div ref={menuRef} className="relative md:hidden">
               <button
                 type="button"
                 aria-label={tr(locale, "Menu", "Меню")}
@@ -70,7 +71,7 @@ export function SiteHeaderV2() {
               </button>
               {open && (
                 <div className="absolute right-0 z-30 mt-2 w-[190px] overflow-hidden rounded-xl border border-border bg-surface-1 p-1 shadow-lg">
-                  {items.map(([href, label]) => (
+                  {items.filter(([href]) => href !== "/cost").map(([href, label]) => (
                     <Link
                       key={href}
                       href={href}
@@ -84,7 +85,7 @@ export function SiteHeaderV2() {
               )}
             </div>
           </div>
-        </div>
+        </nav>
       </div>
     </div>
   );

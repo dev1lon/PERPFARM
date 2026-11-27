@@ -1,7 +1,7 @@
 import { snapshotCacheControl } from "@/lib/cache";
 import { NextResponse, type NextRequest } from "next/server";
 import { UserFacingError, publicMessage } from "@/lib/api-error";
-import { loadStoredFees, loadVenueMarkets, quoteFromSamples } from "@/lib/cost-history";
+import { loadStoredFees, loadVenueMarkets, quoteFromSamples, sameVenueExecutionCost } from "@/lib/cost-history";
 import {
   FUNDING_HOLD_HOURS,
   DEAD_MARKET_OI_USD,
@@ -162,8 +162,7 @@ type PairRanking = {
   cycleCostUsd: number;
   costRangeLowUsd: number;
   costRangeHighUsd: number;
-  // cycleCost = spread + slippage + fees. The two resting LIMIT legs are free;
-  // the two MARKET legs carry the whole book cost, half on each account.
+  // cycleCost = spread + slippage + fees. Only the two MARKET legs cross the book.
   spreadCostUsd: number;
   slippageCostUsd: number;
   feeCostUsd: number;
@@ -235,6 +234,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is not set");
     const tradfiOnly = request.nextUrl.searchParams.get("tradfiOnly") === "true";
     const fillNotionalUsd = accountVolumeUsd / 2;
+    const totalCycleVolumeUsd = accountVolumeUsd * 2;
     const markets = await loadVenueMarkets(slug, fillNotionalUsd);
     // The row the fee watcher wrote, read here for the same reason the cross
     // table reads it: a venue whose published rate has moved is priced from
@@ -272,11 +272,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         // majority class. Venues with one venue-wide rate are unaffected: they
         // hand back the same numbers whatever the class is.
         const marketFees = resolveFees(slug, market.assetClass, storedFees) ?? fees;
-        const feeBps = marketFees.makerBps + marketFees.takerBps;
         appliedFees.set(market.assetClass ?? "", marketFees);
-        const costOf = (legBps: number) => (2 * fillNotionalUsd * (legBps + feeBps)) / 10_000;
-        const cycleCostUsd = costOf(quote.median.legBps);
-        const feeCostUsd = (2 * fillNotionalUsd * feeBps) / 10_000;
+        const costOf = (sample: typeof quote.median) => sameVenueExecutionCost(totalCycleVolumeUsd, sample, marketFees);
+        const cost = costOf(quote.median);
         observations = Math.max(observations, quote.observations);
         // The NEWEST snapshot dates the table: one market that skipped a run
         // must not backdate every other market with it. A TradFi perp trades
@@ -298,14 +296,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           // print LIMIT on the leg the median had crossed.
           firstLimitSide: quote.median.firstLimitSide ?? market.firstLimitSide,
           quoteAsOf: market.bookTs,
-          cycleCostUsd,
-          costRangeLowUsd: costOf(quote.low.legBps),
-          costRangeHighUsd: costOf(quote.high.legBps),
+          cycleCostUsd: cost.totalUsd,
+          costRangeLowUsd: costOf(quote.low).totalUsd,
+          costRangeHighUsd: costOf(quote.high).totalUsd,
           // The breakdown uses the same p50 observation as the headline, so the
           // parts a user reads under a route add up to the number above it.
-          spreadCostUsd: (fillNotionalUsd * quote.median.spreadBps) / 10_000,
-          slippageCostUsd: (2 * fillNotionalUsd * quote.median.impactBps) / 10_000,
-          feeCostUsd,
+          spreadCostUsd: cost.spreadUsd,
+          slippageCostUsd: cost.slippageUsd,
+          feeCostUsd: cost.feesUsd,
           fundingUsd: 0,
           // No spread risk on a same-protocol route: both legs sit on one book
           // at one mark, so there is no gap between venues to drift.
@@ -346,7 +344,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         asOf: newestBookTs ?? new Date().toISOString(),
         fillNotionalUsd,
         accountVolumeUsd,
-        totalCycleVolumeUsd: accountVolumeUsd * 2,
+        totalCycleVolumeUsd,
         holdHours: FUNDING_HOLD_HOURS,
         deadMarketVolumeUsd: DEAD_MARKET_VOLUME_USD,
         deadMarketOiUsd: DEAD_MARKET_OI_USD,

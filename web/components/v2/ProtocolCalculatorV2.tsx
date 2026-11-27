@@ -752,10 +752,13 @@ function HedgeDropdown({
   // The list takes focus when it opens, on the current choice, so the first
   // arrow press moves from where the reader already is.
   useEffect(() => {
-    if (!open) return;
+    if (open) listRef.current?.focus();
+  }, [open]);
+
+  function openList() {
     setActiveIndex(selectedIndex);
-    listRef.current?.focus();
-  }, [open, selectedIndex]);
+    setOpen(true);
+  }
 
   function close(returnFocus: boolean) {
     setOpen(false);
@@ -775,11 +778,11 @@ function HedgeDropdown({
       <button
         ref={buttonRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => open ? close(false) : openList()}
         onKeyDown={(event) => {
           if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            setOpen(true);
+            openList();
           }
         }}
         aria-haspopup="listbox"
